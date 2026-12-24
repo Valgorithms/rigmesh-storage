@@ -1,0 +1,215 @@
+name: release
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      force_bump:
+        description: 'Force a release bump (auto, patch, minor, major)'
+        required: false
+        default: 'auto'
+        type: choice
+        options: [auto, patch, minor, major]
+      dry_run:
+        description: 'Calculate next release version without tagging or publishing'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.6'
+          extensions: sockets, sodium
+          coverage: none
+      - name: Apply optional dependency overrides
+        if: vars.RIGMESH_PROTOCOL_REPO != '' || vars.RIGMESH_PROTOCOL_REF != '' || vars.RIGMESH_SECURITY_REPO != '' || vars.RIGMESH_SECURITY_REF != ''
+        shell: bash
+        env:
+          RIGMESH_PROTOCOL_REPO: ${{ vars.RIGMESH_PROTOCOL_REPO }}
+          RIGMESH_PROTOCOL_REF: ${{ vars.RIGMESH_PROTOCOL_REF }}
+          RIGMESH_SECURITY_REPO: ${{ vars.RIGMESH_SECURITY_REPO }}
+          RIGMESH_SECURITY_REF: ${{ vars.RIGMESH_SECURITY_REF }}
+        run: |
+          php -r '
+          $data = json_decode(file_get_contents("composer.json"), true, 512, JSON_THROW_ON_ERROR);
+          $overrides = [
+              ["https://github.com/Valgorithms/rigmesh-protocol.git", "valgorithms/rigmesh-protocol", getenv("RIGMESH_PROTOCOL_REPO"), getenv("RIGMESH_PROTOCOL_REF")],
+              ["https://github.com/Valgorithms/rigmesh-security.git", "valgorithms/rigmesh-security", getenv("RIGMESH_SECURITY_REPO"), getenv("RIGMESH_SECURITY_REF")],
+          ];
+          foreach ($overrides as [$defaultUrl, $pkg, $repoUrl, $ref]) {
+              if ($repoUrl !== false && $repoUrl !== "") {
+                  foreach ($data["repositories"] as &$repo) {
+                      if (($repo["url"] ?? "") === $defaultUrl) {
+                          $repo["url"] = $repoUrl;
+                      }
+                  }
+                  unset($repo);
+              }
+              if ($ref !== false && $ref !== "") {
+                  $data["require"][$pkg] = $ref;
+              }
+          }
+          file_put_contents("composer.json", json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+          '
+      - run: composer install --no-interaction --prefer-dist
+      - run: composer test
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      FORCE_BUMP: ${{ inputs.force_bump || 'auto' }}
+      DRY_RUN: ${{ inputs.dry_run || 'false' }}
+      REPO_NAME: ${{ github.event.repository.name }}
+      FULL_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Calculate next SemVer release
+        id: semver
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          force = os.environ.get("FORCE_BUMP", "auto")
+          tag_out = subprocess.check_output(["git", "tag", "--list", "v[0-9]*.[0-9]*.[0-9]*", "--sort=-v:refname"], text=True).strip()
+          latest_tag = tag_out.splitlines()[0] if tag_out else ""
+
+          if latest_tag:
+              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", latest_tag)
+              if not m:
+                  sys.exit(f"Unexpected tag format: {latest_tag}")
+              major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+              rev_range = f"{latest_tag}..HEAD"
+          else:
+              major, minor, patch = 0, 0, 0
+              rev_range = "HEAD"
+
+          raw_log = subprocess.check_output(["git", "log", rev_range, "--format=%s%x1f%b%x1e"], text=True)
+          bump_rank = {"none": 0, "patch": 1, "minor": 2, "major": 3}
+          bump = "none"
+
+          def raise_bump(target: str) -> None:
+              global bump
+              if bump_rank[target] > bump_rank[bump]:
+                  bump = target
+
+          for record in raw_log.split("\x1e"):
+              record = record.strip()
+              if not record:
+                  continue
+              parts = record.split("\x1f", 1)
+              subject = parts[0].strip()
+              body = parts[1].strip() if len(parts) > 1 else ""
+              if "[skip release]" in subject or "[skip release]" in body or subject.startswith("chore(release):"):
+                  continue
+              if "BREAKING CHANGE:" in body or re.match(r"^[a-z]+(\([^)]+\))?!:", subject):
+                  raise_bump("minor" if major == 0 else "major")
+              elif re.match(r"^feat(\([^)]+\))?:", subject):
+                  raise_bump("minor")
+              elif re.match(r"^(fix|perf)(\([^)]+\))?:", subject):
+                  raise_bump("patch")
+
+          if force in {"patch", "minor", "major"}:
+              bump = force
+
+          should_release = bump != "none"
+          next_tag = ""
+          if should_release:
+              if not latest_tag:
+                  next_tag = "v1.0.0" if bump == "major" else "v0.1.0"
+              elif bump == "major":
+                  next_tag = f"v{major + 1}.0.0"
+              elif bump == "minor":
+                  next_tag = f"v{major}.{minor + 1}.0"
+              else:
+                  next_tag = f"v{major}.{minor}.{patch + 1}"
+
+          print(f"Latest tag: {latest_tag or '(none)'} | Bump: {bump} | Next tag: {next_tag or '(none)'}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"latest_tag={latest_tag}\n")
+              fh.write(f"bump={bump}\n")
+              fh.write(f"should_release={'true' if should_release else 'false'}\n")
+              fh.write(f"next_tag={next_tag}\n")
+          PY
+
+      - name: Build and publish GitHub Release
+        if: steps.semver.outputs.should_release == 'true' && env.DRY_RUN != 'true'
+        env:
+          NEXT_TAG: ${{ steps.semver.outputs.next_tag }}
+        run: |
+          if git rev-parse --verify "refs/tags/${NEXT_TAG}" >/dev/null 2>&1; then
+            echo "Tag ${NEXT_TAG} already exists; skipping."
+            exit 0
+          fi
+
+          rm -rf release-dist
+          mkdir -p release-dist
+          ARCHIVE="${REPO_NAME}-${NEXT_TAG}.tar.gz"
+          git archive --format=tar.gz --prefix="${REPO_NAME}-${NEXT_TAG}/" -o "release-dist/${ARCHIVE}" HEAD
+
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          dist = Path("release-dist")
+          repo = os.environ["FULL_REPO"]
+          tag = os.environ["NEXT_TAG"]
+          sha = os.environ["GITHUB_SHA"]
+          artifacts = []
+
+          for p in sorted(dist.iterdir()):
+              if p.is_file():
+                  digest = hashlib.sha256(p.read_bytes()).hexdigest()
+                  artifacts.append({
+                      "name": p.name,
+                      "size_bytes": p.stat().st_size,
+                      "sha256": digest,
+                  })
+
+          manifest = {
+              "schema": "rigmesh.release.manifest.v1",
+              "repository": repo,
+              "tag": tag,
+              "version": tag.lstrip("v"),
+              "commit": sha,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "artifacts": artifacts,
+          }
+          (dist / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          (
+            cd release-dist
+            sha256sum "${REPO_NAME}-${NEXT_TAG}.tar.gz" release-manifest.json > SHA256SUMS.txt
+          )
+
+          gh release create "${NEXT_TAG}" release-dist/* \
+            --title "${REPO_NAME} ${NEXT_TAG}" \
+            --generate-notes \
+            --target "${GITHUB_SHA}"

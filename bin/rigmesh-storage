@@ -1,0 +1,88 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+foreach ([__DIR__ . '/../vendor/autoload.php', __DIR__ . '/../../../autoload.php'] as $autoload) {
+    if (is_file($autoload)) {
+        require $autoload;
+        break;
+    }
+}
+
+use Valgorithms\Rigmesh\Protocol\Dto\StorageShareDescriptor;
+use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
+use Valgorithms\Rigmesh\Protocol\Enum\StorageShareMode;
+use Valgorithms\Rigmesh\Storage\JailedFilesystemStore;
+use Valgorithms\Rigmesh\Storage\LocalChunkStore;
+use Valgorithms\Rigmesh\Storage\ShareConfig;
+use Valgorithms\Rigmesh\Storage\VirtualStoragePool;
+
+$cmd = $argv[1] ?? 'shares';
+
+if ($cmd === 'pool-demo') {
+    $base = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-storage-demo-' . bin2hex(random_bytes(4));
+    $a = new LocalChunkStore('local-node', $base . DIRECTORY_SEPARATOR . 'a', 1_048_576, 'chunk-a', 'Local Node A', Provenance::Simulated);
+    $b = new LocalChunkStore('peer-node-b', $base . DIRECTORY_SEPARATOR . 'b', 1_048_576, 'chunk-b', 'Simulated Peer B', Provenance::Simulated);
+    $pool = new VirtualStoragePool('pool-demo', 'Rigmesh Virtual Storage Pool', [$a, $b], chunkSizeBytes: 4_096, replicationFactor: 2, provenance: Provenance::Simulated);
+
+    $payload = str_repeat('rigmesh-pooled-storage-block-', 200);
+    $result = null;
+    $roundTrip = null;
+    $pool->putObject('demo/sample.bin', $payload)->then(static function (array $meta) use (&$result, $pool, &$roundTrip): void {
+        $result = $meta;
+        $pool->getObject('demo/sample.bin')->then(static function (string $bytes) use (&$roundTrip): void {
+            $roundTrip = $bytes;
+        });
+    });
+
+    $output = [
+        'pool' => $pool->descriptor()->toArray(),
+        'object' => $result,
+        'integrity_verified' => $roundTrip === $payload,
+    ];
+
+    // Clean temporary demo files
+    $cleanup = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($base, RecursiveDirectoryIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::CHILD_FIRST
+    );
+    foreach ($cleanup as $item) {
+        if ($item->isDir() && !$item->isLink()) {
+            @rmdir($item->getPathname());
+        } else {
+            @unlink($item->getPathname());
+        }
+    }
+    @rmdir($base);
+
+    echo json_encode($output, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    exit(0);
+}
+
+$rootEnv = getenv('RIGMESH_STORAGE_ROOT');
+$shareId = (string) (getenv('RIGMESH_STORAGE_SHARE_ID') ?: 'default');
+$store = new JailedFilesystemStore();
+if (is_string($rootEnv) && $rootEnv !== '' && is_dir($rootEnv)) {
+    $store->registerShare(new ShareConfig($shareId, $rootEnv, 'Configured Share', StorageShareMode::ReadOnly));
+}
+
+if ($cmd === 'list') {
+    $id = $argv[2] ?? $shareId;
+    $path = $argv[3] ?? '';
+    $entries = $store->list($id, $path);
+    echo json_encode(array_map(static fn ($e): array => $e->toArray(), $entries), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    exit(0);
+}
+
+if ($cmd === 'stat') {
+    $id = $argv[2] ?? $shareId;
+    $path = $argv[3] ?? '';
+    echo json_encode($store->stat($id, $path, true)->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    exit(0);
+}
+
+$shares = $store->listShareDescriptors();
+echo json_encode([
+    'shares' => array_map(static fn (StorageShareDescriptor $d): array => $d->toArray(), $shares),
+], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;

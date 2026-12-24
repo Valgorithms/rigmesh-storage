@@ -1,0 +1,58 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.6'
+          extensions: sockets, sodium
+          coverage: none
+      - name: Apply optional dependency overrides
+        if: vars.RIGMESH_PROTOCOL_REPO != '' || vars.RIGMESH_PROTOCOL_REF != '' || vars.RIGMESH_SECURITY_REPO != '' || vars.RIGMESH_SECURITY_REF != ''
+        shell: bash
+        env:
+          RIGMESH_PROTOCOL_REPO: ${{ vars.RIGMESH_PROTOCOL_REPO }}
+          RIGMESH_PROTOCOL_REF: ${{ vars.RIGMESH_PROTOCOL_REF }}
+          RIGMESH_SECURITY_REPO: ${{ vars.RIGMESH_SECURITY_REPO }}
+          RIGMESH_SECURITY_REF: ${{ vars.RIGMESH_SECURITY_REF }}
+        run: |
+          php -r '
+          $data = json_decode(file_get_contents("composer.json"), true, 512, JSON_THROW_ON_ERROR);
+          $overrides = [
+              ["https://github.com/Valgorithms/rigmesh-protocol.git", "valgorithms/rigmesh-protocol", getenv("RIGMESH_PROTOCOL_REPO"), getenv("RIGMESH_PROTOCOL_REF")],
+              ["https://github.com/Valgorithms/rigmesh-security.git", "valgorithms/rigmesh-security", getenv("RIGMESH_SECURITY_REPO"), getenv("RIGMESH_SECURITY_REF")],
+          ];
+          foreach ($overrides as [$defaultUrl, $pkg, $repoUrl, $ref]) {
+              if ($repoUrl !== false && $repoUrl !== "") {
+                  foreach ($data["repositories"] as &$repo) {
+                      if (($repo["url"] ?? "") === $defaultUrl) {
+                          $repo["url"] = $repoUrl;
+                      }
+                  }
+                  unset($repo);
+              }
+              if ($ref !== false && $ref !== "") {
+                  $data["require"][$pkg] = $ref;
+              }
+          }
+          file_put_contents("composer.json", json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+          '
+      - run: composer install --no-interaction --prefer-dist
+      - run: composer test

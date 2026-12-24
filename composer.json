@@ -1,0 +1,54 @@
+{
+    "name": "valgorithms/rigmesh-storage",
+    "description": "Jailed remote filesystem management, chunked SHA-256 resumable transfers, directory sync, and unified content-addressed storage pooling for rigmesh.",
+    "type": "library",
+    "license": "MIT",
+    "repositories": [
+        {
+            "type": "vcs",
+            "url": "https://github.com/Valgorithms/rigmesh-protocol.git"
+        },
+        {
+            "type": "vcs",
+            "url": "https://github.com/Valgorithms/rigmesh-security.git"
+        },
+        {
+            "type": "vcs",
+            "url": "https://github.com/Valgorithms/rigmesh-transport.git"
+        }
+    ],
+    "require": {
+        "php": "^8.6",
+        "ext-sodium": "*",
+        "react/event-loop": "^1.5",
+        "react/promise": "^3.2",
+        "react/socket": "^1.16",
+        "valgorithms/rigmesh-protocol": "dev-master",
+        "valgorithms/rigmesh-security": "dev-master",
+        "valgorithms/rigmesh-transport": "dev-master"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^12.0 || ^11.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "Valgorithms\\Rigmesh\\Storage\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Valgorithms\\Rigmesh\\Storage\\Tests\\": "tests/"
+        }
+    },
+    "bin": [
+        "bin/rigmesh-storage"
+    ],
+    "scripts": {
+        "test": "phpunit"
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "dev",
+    "prefer-stable": true
+}
