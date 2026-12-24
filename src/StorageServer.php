@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Valgorithms\Rigmesh\Storage;
 
+use InvalidArgumentException;
 use React\EventLoop\LoopInterface;
 use React\Promise\PromiseInterface;
 use RuntimeException;
@@ -34,6 +35,7 @@ final class StorageServer
         private readonly TrustStore $trustStore,
         private readonly ?LocalChunkStore $chunkStore = null,
         private readonly ?string $localPeerId = null,
+        private readonly ?CheckpointSyncService $checkpointSync = null,
     ) {
     }
 
@@ -92,8 +94,15 @@ final class StorageServer
         }
 
         $context = [];
-        if ($op !== 'storage_shares' && isset($frame->header['share_id'])) {
-            $context['share_id'] = (string) $frame->header['share_id'];
+        if ($op !== 'storage_shares') {
+            if (isset($frame->header['share_id'])) {
+                $context['share_id'] = (string) $frame->header['share_id'];
+            } elseif (
+                ($op === 'storage.sync_plan' || $op === 'storage.pull_chunks' || $op === 'storage.commit_checkpoint')
+                && isset($frame->header['root'])
+            ) {
+                $context['share_id'] = (string) $frame->header['root'];
+            }
         }
         if (isset($frame->header['transfer_bytes'])) {
             $context['transfer_bytes'] = max(0, (int) $frame->header['transfer_bytes']);
@@ -103,6 +112,8 @@ final class StorageServer
             $context['transfer_bytes'] = strlen($frame->payload);
         } elseif ($op === 'storage_read_range') {
             $context['transfer_bytes'] = max(0, (int) ($frame->header['length'] ?? 1_048_576));
+        } elseif ($op === 'storage.pull_chunks') {
+            $context['transfer_bytes'] = max(0, (int) ($frame->header['max_batch_bytes'] ?? CheckpointSyncService::DEFAULT_MAX_BATCH_BYTES));
         }
         if (isset($frame->header['on_battery'])) {
             $context['on_battery'] = (bool) $frame->header['on_battery'];
@@ -250,6 +261,77 @@ final class StorageServer
             return new Frame(['ok' => true, 'aborted' => $aborted]);
         }
 
+        if ($op === 'storage.sync_plan') {
+            if ($this->checkpointSync === null) {
+                return new Frame(['error' => 'Checkpoint sync service is not enabled on this node.']);
+            }
+            $rootName = (string) ($h['root'] ?? ($h['share_id'] ?? ''));
+            $relPath = (string) ($h['rel_path'] ?? ($h['path'] ?? ''));
+            $marker = isset($h['required_marker']) && $h['required_marker'] !== '' ? (string) $h['required_marker'] : null;
+            $chunkSize = isset($h['chunk_size']) ? (int) $h['chunk_size'] : CheckpointSyncService::DEFAULT_CHUNK_BYTES;
+            $plan = $this->checkpointSync->syncPlan($rootName, $relPath, $marker, $chunkSize);
+            $encoded = json_encode($plan, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+            if (strlen($encoded) > 200_000) {
+                $filesJson = json_encode($plan['files'], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+                unset($plan['files']);
+                $plan['files_in_payload'] = true;
+
+                return new Frame($plan, $filesJson);
+            }
+
+            return new Frame($plan);
+        }
+
+        if ($op === 'storage.pull_chunks') {
+            if ($this->checkpointSync === null) {
+                return new Frame(['error' => 'Checkpoint sync service is not enabled on this node.']);
+            }
+            $rootName = (string) ($h['root'] ?? ($h['share_id'] ?? ''));
+            $rawHashes = $h['hashes'] ?? ($frame->payload !== '' ? json_decode($frame->payload, true, 16, JSON_THROW_ON_ERROR) : []);
+            if (!is_array($rawHashes) || !array_is_list($rawHashes)) {
+                throw new InvalidArgumentException('hashes must be a list of 64-character lowercase SHA-256 digests.');
+            }
+            $maxBatchBytes = isset($h['max_batch_bytes']) ? (int) $h['max_batch_bytes'] : CheckpointSyncService::DEFAULT_MAX_BATCH_BYTES;
+            $res = $this->checkpointSync->pullChunksRaw($rootName, $rawHashes, $maxBatchBytes);
+            $payload = '';
+            $index = [];
+            $offset = 0;
+            foreach ($res['chunks'] as $hash => $bytes) {
+                $len = strlen($bytes);
+                $index[] = ['hash' => $hash, 'offset' => $offset, 'length' => $len];
+                $payload .= $bytes;
+                $offset += $len;
+            }
+
+            return new Frame([
+                'ok' => true,
+                'encoding' => 'rm01.chunk_batch.v1',
+                'chunks_index' => $index,
+                'missing' => $res['missing'],
+                'deferred' => $res['deferred'],
+                'bytes_returned' => $res['bytes_returned'],
+                'provenance' => $res['provenance'],
+            ], $payload);
+        }
+
+        if ($op === 'storage.commit_checkpoint') {
+            if ($this->checkpointSync === null) {
+                return new Frame(['error' => 'Checkpoint sync service is not enabled on this node.']);
+            }
+            $rootName = (string) ($h['root'] ?? ($h['share_id'] ?? ''));
+            $relPath = (string) ($h['rel_path'] ?? ($h['path'] ?? ''));
+            $checkpointId = (string) ($h['checkpoint_id'] ?? '');
+            $marker = isset($h['required_marker']) && $h['required_marker'] !== '' ? (string) $h['required_marker'] : null;
+            $manifest = isset($h['manifest']) && is_array($h['manifest'])
+                ? $h['manifest']
+                : ($frame->payload !== '' ? json_decode($frame->payload, true, 64, JSON_THROW_ON_ERROR) : null);
+            if (!is_array($manifest)) {
+                throw new InvalidArgumentException('Checkpoint manifest is required.');
+            }
+
+            return new Frame($this->checkpointSync->commitCheckpoint($rootName, $relPath, $checkpointId, $manifest, $marker));
+        }
+
         // Chunk-pool ops require an attached LocalChunkStore
         if ($this->chunkStore === null) {
             return new Frame(['error' => 'Chunk store is not enabled on this node.']);
@@ -330,14 +412,17 @@ final class StorageServer
             'storage_manifest',
             'storage_chunk_get',
             'storage_chunk_has',
-            'storage_chunk_stat' => CapabilityScope::StorageRead,
+            'storage_chunk_stat',
+            'storage.sync_plan',
+            'storage.pull_chunks' => CapabilityScope::StorageRead,
             'storage_mkdir',
             'storage_rename',
             'storage_upload_begin',
             'storage_upload_chunk',
             'storage_upload_commit',
             'storage_upload_abort',
-            'storage_chunk_put' => CapabilityScope::StorageWrite,
+            'storage_chunk_put',
+            'storage.commit_checkpoint' => CapabilityScope::StorageWrite,
             'storage_delete',
             'storage_chunk_delete' => CapabilityScope::StorageDelete,
             default => null,
