@@ -12,6 +12,7 @@ use Valgorithms\Rigmesh\Protocol\Dto\StorageChunkDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\StoragePoolDescriptor;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
+use Valgorithms\Rigmesh\Protocol\HostDomain;
 
 use function React\Promise\reject;
 use function React\Promise\resolve;
@@ -54,6 +55,7 @@ final class VirtualStoragePool
         int $replicationFactor = 1,
         private readonly Provenance $provenance = Provenance::Measured,
         private readonly ?OsEnvironment $osEnv = null,
+        private readonly bool $enforceDistinctHostDomains = true,
     ) {
         $this->chunkSizeBytes = max(4_096, min(JailedFilesystemStore::MAX_CHUNK_BYTES, $chunkSizeBytes));
         $this->replicationFactor = max(1, $replicationFactor);
@@ -92,13 +94,25 @@ final class VirtualStoragePool
         $used = 0;
         $available = 0;
         $descs = [];
+        /** @var array<string, array{quota: int, used: int}> $domainTotals */
+        $domainTotals = [];
 
         foreach ($this->members as $member) {
             $d = $member->descriptor();
             $descs[] = $d;
-            $total += $d->quotaBytes;
-            $used += $d->usedBytes;
-            $available += $d->availableBytes;
+            $domain = HostDomain::effectiveDomain($d->hostDomain, $member->peerId());
+            if (!isset($domainTotals[$domain])) {
+                $domainTotals[$domain] = ['quota' => 0, 'used' => 0];
+            }
+            $domainTotals[$domain]['quota'] = max($domainTotals[$domain]['quota'], $d->quotaBytes);
+            $domainTotals[$domain]['used'] += $d->usedBytes;
+        }
+
+        foreach ($domainTotals as $dt) {
+            $cappedUsed = min($dt['quota'], $dt['used']);
+            $total += $dt['quota'];
+            $used += $cappedUsed;
+            $available += max(0, $dt['quota'] - $cappedUsed);
         }
 
         $os = $this->osEnv ?? match (PHP_OS_FAMILY) {
@@ -360,21 +374,34 @@ final class VirtualStoragePool
                 }
 
                 return $this->fetchChunkWithFailover($chunkId)->then(
-                    function (string $bytes) use ($chunkId, $candidates, $needed, &$migrated, &$healed, &$degraded): PromiseInterface {
+                    function (string $bytes) use ($chunkId, $healthy, $candidates, $needed, &$migrated, &$healed, &$degraded): PromiseInterface {
+                        /** @var array<string, true> $usedDomains */
+                        $usedDomains = [];
+                        foreach ($healthy as $existingPeerId) {
+                            $existingMember = $this->members[$existingPeerId] ?? null;
+                            if ($existingMember !== null) {
+                                $usedDomains[$this->memberEffectiveDomain($existingMember)] = true;
+                            }
+                        }
                         $copied = 0;
                         $p = resolve(null);
                         foreach ($candidates as $target) {
-                            $p = $p->then(function () use ($target, $chunkId, $bytes, $needed, &$copied, &$migrated, &$healed): PromiseInterface {
+                            $p = $p->then(function () use ($target, $chunkId, $bytes, $needed, &$copied, &$migrated, &$healed, &$usedDomains): PromiseInterface {
                                 if ($copied >= $needed) {
+                                    return resolve(null);
+                                }
+                                $domain = $this->memberEffectiveDomain($target);
+                                if ($this->enforceDistinctHostDomains && isset($usedDomains[$domain])) {
                                     return resolve(null);
                                 }
 
                                 return $target->putChunk($chunkId, $bytes)->then(
-                                    function (bool $stored) use ($target, $chunkId, &$copied, &$migrated, &$healed): void {
+                                    function (bool $stored) use ($target, $domain, $chunkId, &$copied, &$migrated, &$healed, &$usedDomains): void {
                                         if ($stored) {
                                             $copied++;
                                             $healed++;
                                             $migrated++;
+                                            $usedDomains[$domain] = true;
                                             $this->recordChunkLocation($chunkId, $target->peerId());
                                         }
                                     },
@@ -443,6 +470,13 @@ final class VirtualStoragePool
                 }
 
                 $candidates = $this->rankedMembersExcluding([$peerId]);
+                $sourceDomain = $this->memberEffectiveDomain($source);
+                usort($candidates, function (ChunkStoreInterface $a, ChunkStoreInterface $b) use ($sourceDomain): int {
+                    $sameA = $this->memberEffectiveDomain($a) === $sourceDomain ? 1 : 0;
+                    $sameB = $this->memberEffectiveDomain($b) === $sourceDomain ? 1 : 0;
+
+                    return $sameA <=> $sameB;
+                });
                 if ($candidates === []) {
                     $lost++;
 
@@ -575,19 +609,32 @@ final class VirtualStoragePool
     private function storeChunkReplicas(string $chunkId, string $bytes, int $targetReplicas, array $existingPeerIds): PromiseInterface
     {
         $placed = $existingPeerIds;
+        /** @var array<string, true> $usedDomains */
+        $usedDomains = [];
+        foreach ($existingPeerIds as $existingPeerId) {
+            $existingMember = $this->members[$existingPeerId] ?? null;
+            if ($existingMember !== null) {
+                $usedDomains[$this->memberEffectiveDomain($existingMember)] = true;
+            }
+        }
         $candidates = $this->rankedMembersExcluding($existingPeerIds);
         $promise = resolve(null);
 
         foreach ($candidates as $member) {
-            $promise = $promise->then(function () use ($member, $chunkId, $bytes, $targetReplicas, &$placed): PromiseInterface {
+            $promise = $promise->then(function () use ($member, $chunkId, $bytes, $targetReplicas, &$placed, &$usedDomains): PromiseInterface {
                 if (count($placed) >= $targetReplicas) {
+                    return resolve(null);
+                }
+                $domain = $this->memberEffectiveDomain($member);
+                if ($this->enforceDistinctHostDomains && isset($usedDomains[$domain])) {
                     return resolve(null);
                 }
 
                 return $member->putChunk($chunkId, $bytes)->then(
-                    static function (bool $stored) use ($member, &$placed): void {
+                    static function (bool $stored) use ($member, $domain, &$placed, &$usedDomains): void {
                         if ($stored) {
                             $placed[] = $member->peerId();
+                            $usedDomains[$domain] = true;
                         }
                     },
                     static fn (): null => null,
@@ -598,6 +645,11 @@ final class VirtualStoragePool
         return $promise->then(static function () use (&$placed): array {
             return array_values(array_unique($placed));
         });
+    }
+
+    private function memberEffectiveDomain(ChunkStoreInterface $member): string
+    {
+        return HostDomain::effectiveDomain($member->descriptor()->hostDomain, $member->peerId());
     }
 
     /**
