@@ -12,6 +12,7 @@ use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
 use Valgorithms\Rigmesh\Protocol\Enum\StorageShareMode;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
+use Valgorithms\Rigmesh\Protocol\HostDomain;
 use Valgorithms\Rigmesh\Transport\TransportInterface;
 
 /**
@@ -31,9 +32,13 @@ final class RemoteChunkStore implements ChunkStoreInterface
         private readonly string $displayName = 'Remote Chunk Store',
         private readonly Provenance $provenance = Provenance::Measured,
         private readonly OsEnvironment $osEnv = OsEnvironment::Unknown,
+        ?string $hostDomain = null,
     ) {
         $this->cachedUsedBytes = max(0, $initialUsedBytes);
+        $this->hostDomain = HostDomain::normalize($hostDomain);
     }
+
+    private readonly ?string $hostDomain;
 
     public function peerId(): string
     {
@@ -220,6 +225,7 @@ final class RemoteChunkStore implements ChunkStoreInterface
             peerId: $this->peerId,
             provenance: $this->provenance,
             osEnv: $this->osEnv,
+            hostDomain: $this->hostDomain,
         );
     }
 }

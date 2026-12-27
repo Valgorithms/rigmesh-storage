@@ -14,6 +14,7 @@ use Valgorithms\Rigmesh\Protocol\Dto\StorageShareDescriptor;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
 use Valgorithms\Rigmesh\Protocol\Enum\StorageShareMode;
+use Valgorithms\Rigmesh\Protocol\HostDomain;
 
 use function React\Promise\resolve;
 
@@ -33,6 +34,7 @@ final class LocalChunkStore implements ChunkStoreInterface
         private readonly string $displayName = 'Local Chunk Store',
         private readonly Provenance $provenance = Provenance::Measured,
         private readonly ?OsEnvironment $osEnv = null,
+        ?string $hostDomain = null,
     ) {
         if ($capacityBytes <= 0) {
             throw new InvalidArgumentException('Chunk store capacity must be positive.');
@@ -45,7 +47,10 @@ final class LocalChunkStore implements ChunkStoreInterface
             throw new RuntimeException('Unable to resolve local chunk store root.');
         }
         $this->rootPath = $real;
+        $this->hostDomain = HostDomain::normalize($hostDomain);
     }
+
+    private readonly ?string $hostDomain;
 
     public function peerId(): string
     {
@@ -217,6 +222,7 @@ final class LocalChunkStore implements ChunkStoreInterface
             peerId: $this->peerId,
             provenance: $this->provenance,
             osEnv: $os,
+            hostDomain: $this->hostDomain,
         );
     }
 
